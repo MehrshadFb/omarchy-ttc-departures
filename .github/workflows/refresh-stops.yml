@@ -1,7 +1,8 @@
 name: refresh-stops
 # The TTC publishes a new schedule roughly every six weeks. Rebuild the
 # shipped stop table from Toronto Open Data every day and open a pull request
-# when it changed, so the plugin never drifts from the feeds it reads. The
+# when it changed, so the plugin never drifts from the feeds it reads. There is
+# at most one such pull request: while it is open, later runs update it. The
 # two feeds are published days apart, and either can be published empty for a
 # while. Until both are usable and describe the same board period the build
 # exits 3 and the run skips quietly, unless the table in the repository has
@@ -34,26 +35,39 @@ jobs:
         run: |
           node --test test/model.test.js
           python3 -m unittest discover -s test/python
-      - name: Open a pull request when the table changed
+      - name: Open or update the pull request when the table changed
         if: steps.build.outputs.skip == 'no'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           # Compare everything except the generation timestamp, so an
-          # unchanged feed does not open a pull request every week.
-          changed=$(python3 - <<'PY'
-          import json, subprocess
+          # unchanged feed does not open or update a pull request every day.
+          same_as() {
+            python3 - "$1" <<'PY'
+          import json, subprocess, sys
           def strip(text):
-              d = json.loads(text); d.get("meta", {}).pop("generated", None); return json.dumps(d, sort_keys=True)
-          out = []
+              d = json.loads(text); d.get("meta", {}).pop("generated", None); return d
           for f in ("data/stops.json", "data/trips.json"):
-              old = subprocess.run(["git", "show", f"HEAD:{f}"], capture_output=True, text=True).stdout or "{}"
-              out.append(strip(old) != strip(open(f).read()))
-          print("yes" if any(out) else "no")
+              old = subprocess.run(["git", "show", f"{sys.argv[1]}:{f}"], capture_output=True, text=True).stdout or "{}"
+              if strip(old) != strip(open(f).read()):
+                  print("no"); break
+          else:
+              print("yes")
           PY
-          )
-          if [[ $changed != yes ]]; then
-            echo "stop table unchanged"; git checkout -- data; exit 0
+          }
+          same=$(same_as HEAD)
+          if [[ $same == yes ]]; then
+            echo "stop table unchanged"; exit 0
+          fi
+          branch="refresh-stops/latest"
+          pr=$(gh pr list --state open --base main --head "$branch" --json number,isCrossRepository \
+            --jq 'map(select(.isCrossRepository | not)) | .[0].number // empty')
+          if [[ -n $pr ]]; then
+            git fetch --depth=1 origin "$branch"
+            same=$(same_as FETCH_HEAD)
+            if [[ $same == yes ]]; then
+              echo "pull request #$pr already has this table"; exit 0
+            fi
           fi
           version=$(python3 -c 'import json; m=json.load(open("data/stops.json"))["meta"]; print(m["surface_feed"]["version"], m["classic_service"]["start"] + "-" + m["classic_service"]["end"])')
           git show HEAD:data/stops.json > "$RUNNER_TEMP/old_stops.json"
@@ -64,12 +78,16 @@ jobs:
             echo
             python3 tools/diff_stops.py "$RUNNER_TEMP/old_stops.json" data/stops.json "$RUNNER_TEMP/old_trips.json" data/trips.json
           } > "$RUNNER_TEMP/body.md"
-          branch="refresh-stops/$(date +%Y%m%d)"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -b "$branch"
           git add data/stops.json data/trips.json
           git commit -m "Refresh stop table from TTC GTFS ($version)" -m "$(cat "$RUNNER_TEMP/body.md")"
-          git push -u origin "$branch"
-          gh pr create --title "Refresh stop table from TTC GTFS ($version)" \
-            --body-file "$RUNNER_TEMP/body.md" --base main --head "$branch"
+          # The branch belongs to this workflow, so replace whatever is on it.
+          git push --force origin "$branch"
+          title="Refresh stop table from TTC GTFS ($version)"
+          if [[ -n $pr ]]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$pr" -f title="$title" -F body=@"$RUNNER_TEMP/body.md" --silent
+          else
+            gh pr create --title "$title" --body-file "$RUNNER_TEMP/body.md" --base main --head "$branch"
+          fi
